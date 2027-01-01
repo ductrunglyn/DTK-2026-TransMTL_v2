@@ -1,0 +1,25 @@
+# Only source code is tracked: no data, documents, results or shell scripts
+__pycache__/
+*.pyc
+venv/
+env/
+.idea/
+.DS_Store
+data/
+logs/
+tokenizer
+word_embedding_pretrain/
+Results_Score/
+*.sh
+*.csv
+*.json
+*.jsonl
+*.pkl
+*.pt
+*.npy
+*.bin
+*.bin.gz
+*.log
+*.zip
+*.docx
+*.pdf

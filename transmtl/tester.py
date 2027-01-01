@@ -1,0 +1,416 @@
+from . import paths
+import logging
+import time
+import numpy as np
+import torch
+from rouge_score import rouge_scorer
+
+from .data_utils import get_loaders, get_loaders_presplit, subword_labels_to_word_labels
+from .model import TransformerMTL
+from .preprocessing import load_fasttext_bin_embeddings, seed_everything, ids_to_text, convert_tags_to_keyphrases
+from .utils import (
+    compute_summary_loss_from_logits,
+    compute_summary_loss_from_logprobs,
+    subword_labels_to_word_labels_fallback,
+    load_checkpoint_state,
+    ensure_decoder_sos,
+)
+
+seed_everything(42)
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("test")
+
+
+def _decode_ids_to_text(ids, tokenizer, idx2word, pad_idx, cls_idx, sep_idx, cat_eos=True):
+    """Decode ids with tokenizer.decode(), which handles the byte-level BPE prefix (Ġ).
+    Falls back to ids_to_text() when no tokenizer is available.
+    """
+    # Cut at the first <eos>: a finished beam can keep generating tokens after it.
+    # cat_eos=False only reproduces an earlier way of scoring, for comparison.
+    ids = list(ids)
+    if cat_eos and sep_idx is not None:
+        for _k, _v in enumerate(ids):
+            if int(_v) == int(sep_idx):
+                ids = ids[:_k]
+                break
+    filtered = [
+        int(i) for i in ids
+        if i != pad_idx
+        and (cls_idx is None or i != cls_idx)
+        and (sep_idx is None or i != sep_idx)
+        and 0 <= int(i) < len(idx2word)
+    ]
+    if not filtered:
+        return ""
+    if tokenizer is not None:
+        try:
+            return tokenizer.decode(filtered).strip()
+        except Exception:
+            pass
+    return ids_to_text(filtered, idx2word, pad_idx, cls_idx, sep_idx)
+
+
+def _compute_summary_loss(out, tgt_sum, pad_idx, ignore_index, label_smoothing, device):
+    """NLLLoss when the copy mechanism is on (summary_log_probs available),
+    CrossEntropyLoss when only summary_logits is available.
+    """
+    log_probs = out.get("summary_log_probs")
+    logits    = out.get("summary_logits")
+
+    if log_probs is not None:
+        pred_lp = (log_probs[:, :-1, :] if log_probs.size(1) >= 2 else log_probs).contiguous()
+        gold    = tgt_sum[:, 1: 1 + pred_lp.size(1)].to(pred_lp.device)
+        return compute_summary_loss_from_logprobs(pred_lp, gold, pad_idx, ignore_index)
+
+    if logits is not None:
+        pred_lg = (logits[:, :-1, :] if logits.size(1) >= 2 else logits).contiguous()
+        gold    = tgt_sum[:, 1: 1 + pred_lg.size(1)].to(pred_lg.device)
+        return compute_summary_loss_from_logits(pred_lg, gold, pad_idx, ignore_index, label_smoothing)
+
+    return torch.tensor(0.0, device=device)
+
+
+def run_test(path_weight, data_path, len_in, len_out, num_workers, batch_size, d_model, pad_idx,
+             pretrained_vec_path, num_layers, num_heads, dff, dropout, freeze_embeddings, mmoe_num_experts,
+             mmoe_expert_hidden, mmoe_gate_hidden, mmoe_dropout, mmoe_use_residual, mmoe_gate_temperature,
+             mmoe_residual_scale, ignore_index, device, use_mmoe, size_vocab,
+             # Result file: <checkpoint>_<result_suffix>_results.txt
+             result_suffix="test",
+             # Per-article predictions (pickle), for comparisons and the bootstrap
+             dump_preds_path=None,
+             # Score the fixed split (test.csv); the gold keyphrases are all phrases of cleaned_keywords
+             split_dir=None, tokenizer_dir=paths.TOKENIZER_DIR,
+             # Options that need split_dir:
+             giai_ma_am_tiet=False, o_bias=0.0, chon_o_bias_val=False):
+
+    # The dataset object is the last item
+    if split_dir is not None:
+        _, val_loader, test_loader, vocab, pad_idx, word2idx, idx2word, _, ds, ds_va, ds_te = get_loaders_presplit(
+            split_dir, len_in, len_out, num_workers, batch_size,
+            tokenizer_dir=tokenizer_dir, vocab_size=size_vocab, min_frequency=3, chi_test=True,
+            kem_val=chon_o_bias_val,
+        )
+    else:
+        ds_te = None
+        _, _, test_loader, vocab, pad_idx, word2idx, idx2word, _, ds = get_loaders(
+            data_path, len_in, len_out, num_workers, batch_size,
+            val_ratio=0.2, test_ratio=0.2, seed=42, min_freq=3, vocab_size=size_vocab
+        )
+    tokenizer = getattr(ds, "tokenizer", None)
+    if tokenizer is None:
+        logger.warning("Tokenizer not found in dataset — ROUGE will use ids_to_text.")
+
+    emb_matrix = None
+    if pretrained_vec_path is not None:
+        emb_matrix = load_fasttext_bin_embeddings(
+            word2idx, pretrained_vec_path, d_model, pad_idx
+        )
+
+    model = TransformerMTL(
+        num_layers=num_layers, d_model=d_model, num_heads=num_heads, dff=dff,
+        max_len_in=len_in, max_len_out=len_out, dropout=dropout,
+        emb_matrix=emb_matrix, word2idx=word2idx, idx2word=idx2word, num_key_labels=5,
+        freeze_embeddings=freeze_embeddings,
+        mmoe_num_experts=mmoe_num_experts,
+        mmoe_expert_hidden=mmoe_expert_hidden,
+        mmoe_gate_hidden=mmoe_gate_hidden,
+        mmoe_dropout=mmoe_dropout,
+        mmoe_use_residual=mmoe_use_residual,
+        mmoe_gate_temperature=mmoe_gate_temperature,
+        mmoe_residual_scale=mmoe_residual_scale,
+        use_mmoe=use_mmoe,
+        use_copy=True,  # must match the training configuration
+    )
+    model = model.to(device)
+
+    state = load_checkpoint_state(path_weight, device)
+    _missing, _unexpected = model.load_state_dict(state, strict=False)
+    # strict=False silently skips mismatched parameters, so report them
+    if _missing or _unexpected:
+        logger.warning(f"The checkpoint does NOT match the model: missing {list(_missing)[:5]} "
+                       f"(total {len(_missing)}), unexpected {list(_unexpected)[:5]} (total {len(_unexpected)})")
+    else:
+        logger.info("The checkpoint matches the model: no missing or unexpected parameters.")
+    model.eval()
+
+    # Choose o_bias on validation; the test set is scored once with the chosen value
+    from . import training_extras as NC
+    bang_o_bias = None
+    if chon_o_bias_val:
+        o_bias, bang_o_bias = NC.chon_o_bias(model, val_loader, [list(g) for g in ds_va.keywords_text],
+                                             ds.tokenizer, pad_idx, device)
+        for _b, _r in bang_o_bias.items():
+            logger.info(f"[VAL o_bias {_b:.2f}] P {_r['P']:.4f} R {_r['R']:.4f} F1 {_r['F1']:.4f} | {_r['cum_moi_bai']:.2f} phrases/article")
+        logger.info(f"[VAL] selected o_bias = {o_bias}")
+    kw_at_b0 = []; kw_at_b = []
+
+    # Vietnamese syllable tokenizer for ROUGE
+    from .evaluation import tao_rouge_scorer
+    scorer       = tao_rouge_scorer(["rouge1", "rouge2", "rougeL"])
+    rouge1_list  = []; rouge2_list = []; rougel_list = []
+    dump_records = [] if dump_preds_path else None
+    all_pred_kws = []; all_gold_kws = []
+    all_pred_sums = []; all_src_texts = []
+    total_sum_loss = 0.0; total_key_loss = 0.0; n_samples = 0
+
+    logger.info("Running evaluation on test set...")
+    start = time.time()
+
+    with torch.no_grad():
+        for batch in test_loader:
+            if len(batch) == 7:
+                src, tgt_sum, attn, labels, raw_texts, token_maps, word_texts = batch
+            else:
+                src, tgt_sum, attn, labels = batch[:4]
+                raw_texts = None; token_maps = None; word_texts = None
+
+            src    = src.to(device); tgt_sum = tgt_sum.to(device); labels = labels.to(device)
+            B_cur  = src.size(0)
+
+            # The target needs SOS for the same loss as in training
+            tgt_sum_sos = ensure_decoder_sos(tgt_sum, model, device)
+            out = model(inp=src, tar=tgt_sum_sos, labels=labels, task="both", training=False)
+            key_nll = out.get("key_nll", 0.0)
+
+            # Beam search with the copy mechanism, otherwise greedy auto-regressive decoding
+            gen_ids_list = None
+            try:
+                gen_ids_list = model.beam_search_generate_batch(
+                    src, model.max_len_out, beam_size=3, len_penalty=0.6, n_gram_block=3
+                )
+            except Exception as e:
+                logger.debug(f"Beam search failed → fallback greedy: {e}")
+                try:
+                    gen_ids_list = model.greedy_decode_batch(src, max_len=model.max_len_out)
+                except Exception as e2:
+                    logger.debug(f"Greedy decode also failed: {e2}")
+                    gen_ids_list = [[] for _ in range(B_cur)]
+
+            key_decoded = out.get("key_decoded")
+            if key_decoded is not None and isinstance(key_decoded, torch.Tensor):
+                key_decoded = key_decoded.cpu().numpy()
+            dec_b = (NC.giai_ma_crf(model, out["key_emissions"], src, pad_idx, o_bias)
+                     if (giai_ma_am_tiet and o_bias) else None)
+
+            tgt_np = tgt_sum_sos.cpu().numpy()
+
+            for i in range(B_cur):
+                if word_texts is not None:
+                    token_words = word_texts[i]
+                else:
+                    token_ids   = src.cpu().numpy()[i].tolist()
+                    token_words = [
+                        idx2word[int(idx)] if 0 <= int(idx) < len(idx2word) else "<unk>"
+                        for idx in token_ids if int(idx) != pad_idx
+                    ]
+                num_words = len(token_words)
+
+                subword_len = len(token_maps[i]) if token_maps is not None else src.size(1)
+
+                ref_ids  = tgt_np[i].tolist()
+                ref_text = _decode_ids_to_text(
+                    ref_ids, tokenizer, idx2word, pad_idx, model.cls_idx, model.sep_idx
+                )
+
+                gen_seq  = gen_ids_list[i] if i < len(gen_ids_list) else []
+                pred_ids = list(gen_seq) if isinstance(gen_seq, (list, tuple, np.ndarray)) else []
+                pred_text = _decode_ids_to_text(
+                    pred_ids, tokenizer, idx2word, pad_idx, model.cls_idx, model.sep_idx
+                )
+
+                # ROUGE
+                _r1 = _r2 = _rl = None
+                try:
+                    score = scorer.score(ref_text, pred_text)
+                    _r1, _r2, _rl = (score["rouge1"].fmeasure,
+                                     score["rouge2"].fmeasure,
+                                     score["rougeL"].fmeasure)
+                    rouge1_list.append(_r1)
+                    rouge2_list.append(_r2)
+                    rougel_list.append(_rl)
+                except Exception as e:
+                    logger.debug(f"ROUGE scoring failed sample {i}: {e}")
+
+                # Keyphrases: map subword tags to words
+                if key_decoded is not None:
+                    sub_pred = [int(x) for x in key_decoded[i][:subword_len]]
+                else:
+                    sub_pred = []
+                label_row = labels.cpu().numpy()[i].tolist()
+                sub_gold  = [int(x) for x in label_row[:subword_len]]
+
+                if token_maps is not None and num_words > 0:
+                    token_map = token_maps[i]
+                    if not token_map:
+                        token_map = list(range(subword_len))
+                    try:
+                        if callable(subword_labels_to_word_labels):
+                            word_pred_labels = subword_labels_to_word_labels(
+                                sub_pred, token_map, num_words
+                            ) if sub_pred else [0] * num_words
+                            word_gold_labels = subword_labels_to_word_labels(
+                                sub_gold, token_map, num_words
+                            )
+                        else:
+                            raise Exception("not callable")
+                    except Exception:
+                        word_pred_labels = subword_labels_to_word_labels_fallback(
+                            sub_pred, token_map, num_words
+                        ) if sub_pred else [0] * num_words
+                        word_gold_labels = subword_labels_to_word_labels_fallback(
+                            sub_gold, token_map, num_words
+                        )
+                else:
+                    word_pred_labels = sub_pred[:num_words] if sub_pred else []
+                    word_gold_labels = sub_gold[:num_words]
+
+                all_pred_kws.append(
+                    convert_tags_to_keyphrases(word_pred_labels, token_words) if word_pred_labels else []
+                )
+                all_gold_kws.append(
+                    convert_tags_to_keyphrases(word_gold_labels, token_words) if word_gold_labels else []
+                )
+                if giai_ma_am_tiet:
+                    _offs = NC.offsets_cua(tokenizer, raw_texts[i], subword_len)
+                    kw_at_b0.append(NC.giai_ma_cum_am_tiet(sub_pred, _offs, raw_texts[i]) if sub_pred else [])
+                    kw_at_b.append(NC.giai_ma_cum_am_tiet(list(dec_b[i][:subword_len]), _offs, raw_texts[i])
+                                   if dec_b is not None else kw_at_b0[-1])
+                all_pred_sums.append(pred_text)
+                all_src_texts.append(" ".join(token_words) if token_words else "")
+                if dump_records is not None:
+                    dump_records.append({
+                        "pred_sum": pred_text,
+                        # Without the cut at <eos>, for comparison only
+                        "pred_sum_khong_cat_eos": _decode_ids_to_text(
+                            pred_ids, tokenizer, idx2word, pad_idx,
+                            model.cls_idx, model.sep_idx, cat_eos=False),
+                        "ref_sum": ref_text,
+                        "r1": _r1, "r2": _r2, "rl": _rl,
+                        "pred_kws": all_pred_kws[-1], "gold_kws": all_gold_kws[-1],
+                    })
+                n_samples += 1
+
+            batch_sum_loss = float(
+                _compute_summary_loss(
+                    out, tgt_sum_sos, pad_idx, ignore_index,
+                    label_smoothing=0.0, device=device
+                ).item()
+            )
+            batch_key_loss = float(key_nll.item()) if isinstance(key_nll, torch.Tensor) else float(key_nll)
+            total_sum_loss += batch_sum_loss * B_cur
+            total_key_loss += batch_key_loss * B_cur
+
+    # ---- Scores on the fixed split ----
+    ket_qua_fkd = None
+    if ds_te is not None:
+        import json as _json
+        from .evaluation import evaluate_keyphrase_full, novel_ngram_ratio, evaluate_keyphrase_lists as _ekl
+        assert n_samples == len(ds_te.keywords_text), "the test loader must keep the order (shuffle=False)"
+        gold_full = [list(g) for g in ds_te.keywords_text]
+        # Predicted phrases are built from whitespace-separated words, so punctuation can stick to them ("Mỹ,").
+        # The "bo_dau_cau" variant strips punctuation at both ends of the predicted phrases; the metric is the same.
+        _DC = " \"'“”‘’(),.:;!?—-[]{}<>…"
+        pred_bdc = [[x for x in (k.strip(_DC) for k in ks) if x] for ks in all_pred_kws]
+        k_tho = evaluate_keyphrase_full(all_pred_kws, gold_full, all_src_texts)
+        k_bdc = evaluate_keyphrase_full(pred_bdc, gold_full, all_src_texts)
+        k_nhan = _ekl(all_pred_kws, all_gold_kws)  # gold phrases rebuilt from the BIOES labels
+        nov = {f"novel-{n}gram": float(np.mean([novel_ngram_ratio(p, s_, n) for p, s_ in zip(all_pred_sums, all_src_texts)]))
+               for n in (1, 2, 3)}
+        r = {"ROUGE-1": float(np.mean(rouge1_list)), "ROUGE-2": float(np.mean(rouge2_list)),
+             "ROUGE-L": float(np.mean(rougel_list)), "n": n_samples, **nov}
+        nang_cap = {}
+        if giai_ma_am_tiet:
+            k_at0 = evaluate_keyphrase_full(kw_at_b0, gold_full, all_src_texts)
+            k_atb = evaluate_keyphrase_full(kw_at_b, gold_full, all_src_texts)
+            nang_cap = {
+                "tu_khoa_am_tiet_o_bias_0": k_at0,
+                "tu_khoa_am_tiet_o_bias_chon": k_atb,
+                "o_bias_chon_tren_val": o_bias,
+                "bang_o_bias_val": {str(k): v for k, v in (bang_o_bias or {}).items()},
+                "Combined_am_tiet_o_bias_chon": (r["ROUGE-L"] + k_atb["micro"]["F1-score"]) / 2,
+                "Combined_am_tiet_o_bias_0": (r["ROUGE-L"] + k_at0["micro"]["F1-score"]) / 2,
+                "cum_moi_bai_o_bias_chon": float(np.mean([len(x) for x in kw_at_b])),
+                "ty_le_bai_khong_co_cum": float(np.mean([len(x) == 0 for x in kw_at_b])),
+            }
+            logger.info(f"[TEST] syllable-level Key-F1 o_bias 0: {k_at0['micro']['F1-score']:.4f} | "
+                        f"o_bias {o_bias}: {k_atb['micro']['F1-score']:.4f} "
+                        f"(P {k_atb['micro']['Precision']:.4f} R {k_atb['micro']['Recall']:.4f}) | "
+                        f"Combined {nang_cap['Combined_am_tiet_o_bias_chon']:.4f}")
+        ket_qua_fkd = {
+            **nang_cap,
+            "tom_tat": r,
+            "tu_khoa_vang_day_du": k_tho,
+            "tu_khoa_vang_day_du_bo_dau_cau": k_bdc,
+            "tu_khoa_vang_tu_nhan_BIOES": k_nhan,
+            "Combined": (r["ROUGE-L"] + k_tho["micro"]["F1-score"]) / 2,
+            "Combined_bo_dau_cau": (r["ROUGE-L"] + k_bdc["micro"]["F1-score"]) / 2,
+            "checkpoint": path_weight, "use_mmoe": use_mmoe,
+        }
+        with open(path_weight.replace(".pt", f"_{result_suffix}_results.json"), "w", encoding="utf-8") as _f:
+            _json.dump(ket_qua_fkd, _f, ensure_ascii=False, indent=2)
+        if dump_records is not None:
+            for _k, (_rec, _g, _pb) in enumerate(zip(dump_records, gold_full, pred_bdc)):
+                _rec["gold_kws_day_du"] = _g
+                _rec["pred_kws_bo_dau_cau"] = _pb
+                if giai_ma_am_tiet:
+                    _rec["pred_kws_am_tiet_o_bias_0"] = kw_at_b0[_k]
+                    _rec["pred_kws_am_tiet_o_bias_chon"] = kw_at_b[_k]
+        logger.info(f"[TEST] R-1 {r['ROUGE-1']:.4f} R-2 {r['ROUGE-2']:.4f} R-L {r['ROUGE-L']:.4f} | "
+                    f"Key-F1 all gold phrases {k_tho['micro']['F1-score']:.4f} (punctuation stripped {k_bdc['micro']['F1-score']:.4f}) | "
+                    f"Key-F1 gold from labels {k_nhan['F1-score']:.4f}")
+
+    if dump_records is not None:
+        import pickle as _pkl
+        with open(dump_preds_path, "wb") as _f:
+            _pkl.dump({"model": path_weight, "records": dump_records}, _f)
+        logger.info(f"Wrote {len(dump_records)} predictions → {dump_preds_path}")
+
+    elapsed = time.time() - start
+    logger.info(f"Evaluation finished in {elapsed:.1f}s on {n_samples} samples.")
+
+    rouge1 = float(np.mean(rouge1_list)) if rouge1_list else 0.0
+    rouge2 = float(np.mean(rouge2_list)) if rouge2_list else 0.0
+    rougel = float(np.mean(rougel_list)) if rougel_list else 0.0
+
+    from .evaluation import evaluate_keyphrase_lists
+    key_metrics  = evaluate_keyphrase_lists(all_pred_kws, all_gold_kws)
+    avg_sum_loss = total_sum_loss / n_samples if n_samples > 0 else 0.0
+    avg_key_loss = total_key_loss / n_samples if n_samples > 0 else 0.0
+
+    logger.info("=== FINAL TEST RESULTS ===")
+    logger.info(f"Mode: {'MMoE' if use_mmoe else 'Direct'} | Copy: ON")
+    logger.info(f"Avg Summary Loss: {avg_sum_loss:.4f}")
+    logger.info(f"Avg Key Loss:     {avg_key_loss:.4f}")
+    logger.info(f"ROUGE-1: {rouge1:.4f}")
+    logger.info(f"ROUGE-2: {rouge2:.4f}")
+    logger.info(f"ROUGE-L: {rougel:.4f}")
+    logger.info(
+        f"Keyphrase F1: {key_metrics['F1-score']:.4f} "
+        f"(P: {key_metrics['Precision']:.4f}, R: {key_metrics['Recall']:.4f})"
+    )
+
+    result_txt_path = path_weight.replace(".pt", f"_{result_suffix}_results.txt")
+    with open(result_txt_path, "w", encoding="utf-8") as f:
+        f.write(f"=== FINAL TEST RESULTS ({'MMoE' if use_mmoe else 'Direct'} | Copy: ON) ===\n")
+        f.write("# ROUGE with the Vietnamese syllable tokenizer; summaries cut at the first <eos>\n")
+        f.write(f"# Test articles: {n_samples}\n")
+        f.write(f"Avg Summary Loss: {avg_sum_loss:.4f}\n")
+        f.write(f"Avg Key Loss:     {avg_key_loss:.4f}\n")
+        f.write(f"ROUGE-1: {rouge1:.4f}\n")
+        f.write(f"ROUGE-2: {rouge2:.4f}\n")
+        f.write(f"ROUGE-L: {rougel:.4f}\n")
+        f.write(
+            f"Keyphrase F1: {key_metrics['F1-score']:.4f} "
+            f"(P: {key_metrics['Precision']:.4f}, R: {key_metrics['Recall']:.4f})\n"
+        )
+
+    return {
+        "avg_sum_loss": avg_sum_loss,
+        "avg_key_loss": avg_key_loss,
+        "rouge1": rouge1,
+        "rouge2": rouge2,
+        "rougeL": rougel,
+        "key_metrics": key_metrics,
+        "n_samples": n_samples,
+        "ket_qua_fkd": ket_qua_fkd,
+    }
